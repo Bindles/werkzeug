@@ -32,7 +32,10 @@ fn redirect(location: &str) -> MatchOutcome {
 
 fn not_allowed(allowed: &[&str]) -> MatchOutcome {
     MatchOutcome::MethodNotAllowed {
-        allowed: allowed.iter().map(|m| m.to_string()).collect(),
+        allowed: allowed
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
     }
 }
 

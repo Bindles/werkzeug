@@ -14,5 +14,4 @@ categories = ["development-tools"]
 
 [dependencies]
 thiserror = { version = "2" }
-form_urlencoded = { version = "1" }
 percent-encoding = { version = "2" }
