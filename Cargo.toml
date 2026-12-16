@@ -1,0 +1,18 @@
+[package]
+name = "werkzeug"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+authors = ["Bindles"]
+description = "URL rule matching and building with converters, methods and redirects shaped like werkzeug's routing module."
+repository = "https://github.com/Bindles/werkzeug"
+homepage = "https://bindles-rust-ports-7k5h3q.freebuff.site/docs/werkzeug"
+readme = "README.md"
+keywords = ["rustports", "rust", "python"]
+categories = ["development-tools"]
+
+[dependencies]
+thiserror = { version = "2" }
+form_urlencoded = { version = "1" }
+percent-encoding = { version = "2" }
