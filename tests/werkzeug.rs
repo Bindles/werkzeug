@@ -1127,3 +1127,97 @@ fn many_rules_still_pick_the_right_one() {
         not_allowed(&["GET", "HEAD"])
     );
 }
+
+#[test]
+fn precomputed_specificity_and_indexed_endpoints_preserve_behaviour() {
+    let map = map_with(vec![
+        Rule::new("/users/<int:id>").unwrap().endpoint("int"),
+        Rule::new("/users/<name>").unwrap().endpoint("string"),
+        Rule::new("/users/me").unwrap().endpoint("literal"),
+        Rule::new("/files/<path:rest>").unwrap().endpoint("files"),
+    ]);
+    assert_eq!(
+        map.match_request("GET", "/users/me"),
+        matched("literal", &[])
+    );
+    assert_eq!(
+        map.match_request("GET", "/users/42"),
+        matched("int", &[("id", "42")])
+    );
+    assert_eq!(
+        map.match_request("GET", "/users/alice"),
+        matched("string", &[("name", "alice")])
+    );
+    assert_eq!(
+        map.match_request("GET", "/files/a/b%20c"),
+        matched("files", &[("rest", "a/b c")])
+    );
+    assert_eq!(
+        map.match_request("GET", "/users/me/"),
+        redirect("/users/me")
+    );
+    assert_eq!(
+        map.match_request("DELETE", "/users/me"),
+        not_allowed(&["GET", "HEAD"])
+    );
+    let mut duplicate = Map::new();
+    duplicate.add(Rule::new("/a").unwrap()).unwrap();
+    assert_eq!(
+        duplicate
+            .add(Rule::new("/b").unwrap().endpoint("/a"))
+            .unwrap_err(),
+        RoutingError::DuplicateEndpoint("/a".to_string())
+    );
+    assert_eq!(map.build("literal", &args(&[])).unwrap(), "/users/me");
+    assert_eq!(
+        map.build("int", &args(&[("id", "007")])).unwrap(),
+        "/users/7"
+    );
+}
+
+#[test]
+fn borrowed_and_encoded_segments_match_and_build_unchanged() {
+    let map = map_with(vec![
+        Rule::new("/u/<name>/<uuid:key>").unwrap().endpoint("u"),
+        Rule::new("/docs/<path:file>").unwrap().endpoint("docs"),
+    ]);
+    assert_eq!(
+        map.match_request(
+            "GET",
+            "/u/ol%C3%A9/550E8400-E29B-41D4-A716-446655440000?x=1"
+        ),
+        matched(
+            "u",
+            &[
+                ("name", "olé"),
+                ("key", "550e8400-e29b-41d4-a716-446655440000"),
+            ]
+        )
+    );
+    assert_eq!(
+        map.build(
+            "u",
+            &args(&[
+                ("name", "a b"),
+                ("key", "550E8400-E29B-41D4-A716-446655440000"),
+            ])
+        )
+        .unwrap(),
+        "/u/a%20b/550e8400-e29b-41d4-a716-446655440000"
+    );
+    assert_eq!(
+        map.match_request("GET", "/docs/a/b%2Fc"),
+        matched("docs", &[("file", "a/b/c")])
+    );
+    assert_eq!(
+        map.build("docs", &args(&[("file", "a/b c")])).unwrap(),
+        "/docs/a/b%20c"
+    );
+    assert_eq!(
+        map.build("docs", &args(&[("file", "a//b")])).unwrap_err(),
+        RoutingError::InvalidValue {
+            name: "file".to_string(),
+            value: "a//b".to_string()
+        }
+    );
+}

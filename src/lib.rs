@@ -74,7 +74,9 @@
 //! - Sub-locations, weighted host matching and endpoint redirects (`redirect`)
 //!   are not ported.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::fmt::Write;
 
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use thiserror::Error;
@@ -177,6 +179,7 @@ enum Segment {
 pub struct Rule {
     raw: String,
     segments: Vec<Segment>,
+    specificity: Specificity,
     endpoint: Option<String>,
     methods: Vec<String>,
     strict_slashes: bool,
@@ -195,9 +198,11 @@ impl Rule {
     /// a `<path>` converter that is not the last segment.
     pub fn new(rule: &str) -> Result<Rule, RoutingError> {
         let (segments, trailing_slash) = parse_rule(rule)?;
+        let specificity = specificity_of(&segments);
         Ok(Rule {
             raw: rule.to_string(),
             segments,
+            specificity,
             endpoint: None,
             methods: default_methods(),
             strict_slashes: true,
@@ -250,26 +255,21 @@ impl Rule {
         &self.raw
     }
 
-    fn specificity(&self) -> Specificity {
-        let literals = self
-            .segments
-            .iter()
-            .filter(|segment| matches!(segment, Segment::Literal(_)))
-            .count();
-        let ranks = self
-            .segments
-            .iter()
-            .filter_map(|segment| match segment {
-                Segment::Variable { converter, .. } => Some(converter.rank()),
-                Segment::Literal(_) => None,
-            })
-            .collect();
-        Specificity { literals, ranks }
-    }
-
     fn allows(&self, method: &str) -> bool {
         self.methods.iter().any(|allowed| allowed == method)
     }
+}
+
+fn specificity_of(segments: &[Segment]) -> Specificity {
+    let mut literals = 0usize;
+    let mut ranks = Vec::with_capacity(segments.len());
+    for segment in segments {
+        match segment {
+            Segment::Literal(_) => literals += 1,
+            Segment::Variable { converter, .. } => ranks.push(converter.rank()),
+        }
+    }
+    Specificity { literals, ranks }
 }
 
 fn default_methods() -> Vec<String> {
@@ -420,12 +420,16 @@ fn parse_converter(converter: &str, rule: &str) -> Result<Converter, RoutingErro
 #[derive(Debug, Clone, Default)]
 pub struct Map {
     rules: Vec<Rule>,
+    endpoints: BTreeMap<String, usize>,
 }
 
 impl Map {
     /// Create an empty map.
     pub fn new() -> Map {
-        Map { rules: Vec::new() }
+        Map {
+            rules: Vec::new(),
+            endpoints: BTreeMap::new(),
+        }
     }
 
     /// Register a rule.
@@ -436,13 +440,11 @@ impl Map {
     /// endpoint name is already registered.
     pub fn add(&mut self, rule: Rule) -> Result<(), RoutingError> {
         let name = rule.endpoint_name();
-        if self
-            .rules
-            .iter()
-            .any(|existing| existing.endpoint_name() == name)
-        {
+        if self.endpoints.contains_key(name) {
             return Err(RoutingError::DuplicateEndpoint(name.to_string()));
         }
+        let index = self.rules.len();
+        self.endpoints.insert(name.to_string(), index);
         self.rules.push(rule);
         Ok(())
     }
@@ -462,8 +464,8 @@ impl Map {
             return MatchOutcome::NotFound;
         };
 
-        let mut best_full: Option<(Specificity, String, BTreeMap<String, String>)> = None;
-        let mut best_redirect: Option<(Specificity, String)> = None;
+        let mut best_full: Option<(&Specificity, String, BTreeMap<String, String>)> = None;
+        let mut best_redirect: Option<(&Specificity, String)> = None;
         let mut any_path_match = false;
         let mut allowed: Vec<String> = Vec::new();
 
@@ -476,33 +478,31 @@ impl Map {
             if slash_matches {
                 any_path_match = true;
                 if rule.allows(&method) {
-                    let specificity = rule.specificity();
                     let better = match &best_full {
-                        Some((best, _, _)) => specificity > *best,
+                        Some((best, _, _)) => &rule.specificity > best,
                         None => true,
                     };
                     if better {
                         best_full = Some((
-                            specificity,
+                            &rule.specificity,
                             rule.endpoint_name().to_string(),
-                            arguments.clone(),
+                            arguments,
                         ));
                     }
-                } else {
+                } else if best_full.is_none() {
                     allowed.extend(rule.methods.iter().cloned());
                 }
-            } else if rule.allows(&method) {
+            } else if best_full.is_none() && rule.allows(&method) {
                 // Strict rule with the opposite trailing-slash form: candidate
                 // for a canonical redirect, but only if nothing matches
                 // directly.
                 if let Some(location) = render_rule_path(rule, &arguments) {
-                    let specificity = rule.specificity();
                     let better = match &best_redirect {
-                        Some((best, _)) => specificity > *best,
+                        Some((best, _)) => &rule.specificity > best,
                         None => true,
                     };
                     if better {
-                        best_redirect = Some((specificity, location));
+                        best_redirect = Some((&rule.specificity, location));
                     }
                 }
             }
@@ -541,20 +541,23 @@ impl Map {
         endpoint: &str,
         values: &BTreeMap<String, String>,
     ) -> Result<String, RoutingError> {
-        let rule = self
-            .rules
-            .iter()
-            .find(|rule| rule.endpoint_name() == endpoint)
+        let index = *self
+            .endpoints
+            .get(endpoint)
             .ok_or_else(|| RoutingError::UnknownEndpoint(endpoint.to_string()))?;
+        let rule = &self.rules[index];
 
         if rule.segments.is_empty() {
             return Ok("/".to_string());
         }
 
-        let mut parts = Vec::with_capacity(rule.segments.len());
-        for segment in &rule.segments {
+        let mut out = String::from("/");
+        for (index, segment) in rule.segments.iter().enumerate() {
+            if index > 0 {
+                out.push('/');
+            }
             match segment {
-                Segment::Literal(literal) => parts.push(encode_unreserved(literal)),
+                Segment::Literal(literal) => push_percent_encoded(&mut out, literal),
                 Segment::Variable { name, converter } => {
                     let value = values
                         .get(name)
@@ -565,13 +568,10 @@ impl Map {
                             value: value.clone(),
                         }
                     })?;
-                    parts.push(encoded);
+                    out.push_str(&encoded);
                 }
             }
         }
-
-        let mut out = String::from("/");
-        out.push_str(&parts.join("/"));
         if rule.trailing_slash {
             out.push('/');
         }
@@ -579,7 +579,7 @@ impl Map {
     }
 }
 
-fn split_request_path(path: &str) -> Option<(Vec<String>, bool)> {
+fn split_request_path(path: &str) -> Option<(Vec<Cow<'_, str>>, bool)> {
     let end = path.find(['?', '#']).unwrap_or(path.len());
     let raw = &path[..end];
     if !raw.starts_with('/') {
@@ -597,20 +597,25 @@ fn split_request_path(path: &str) -> Option<(Vec<String>, bool)> {
         rest
     };
     let segments = if core.is_empty() {
-        vec![String::new()]
+        vec![Cow::Borrowed("")]
     } else {
         core.split('/').map(decode_segment).collect()
     };
     Some((segments, trailing))
 }
 
-fn decode_segment(raw: &str) -> String {
-    percent_encoding::percent_decode_str(raw)
-        .decode_utf8_lossy()
-        .into_owned()
+fn decode_segment(raw: &str) -> Cow<'_, str> {
+    if !raw.as_bytes().contains(&b'%') {
+        return Cow::Borrowed(raw);
+    }
+    Cow::Owned(
+        percent_encoding::percent_decode_str(raw)
+            .decode_utf8_lossy()
+            .into_owned(),
+    )
 }
 
-fn match_segments(rule: &Rule, segments: &[String]) -> Option<BTreeMap<String, String>> {
+fn match_segments(rule: &Rule, segments: &[Cow<'_, str>]) -> Option<BTreeMap<String, String>> {
     let mut arguments = BTreeMap::new();
     let mut index = 0usize;
 
@@ -618,7 +623,7 @@ fn match_segments(rule: &Rule, segments: &[String]) -> Option<BTreeMap<String, S
         match segment {
             Segment::Literal(literal) => {
                 let decoded = segments.get(index)?;
-                if literal != decoded {
+                if literal != decoded.as_ref() {
                     return None;
                 }
                 index += 1;
@@ -631,7 +636,13 @@ fn match_segments(rule: &Rule, segments: &[String]) -> Option<BTreeMap<String, S
                 if index >= segments.len() {
                     return None;
                 }
-                let rest = segments[index..].join("/");
+                let mut rest = String::new();
+                for (offset, segment) in segments[index..].iter().enumerate() {
+                    if offset > 0 {
+                        rest.push('/');
+                    }
+                    rest.push_str(segment.as_ref());
+                }
                 if rest.is_empty() {
                     return None;
                 }
@@ -640,7 +651,7 @@ fn match_segments(rule: &Rule, segments: &[String]) -> Option<BTreeMap<String, S
             }
             Segment::Variable { name, converter } => {
                 let decoded = segments.get(index)?;
-                let value = normalize_captured(converter, decoded)?;
+                let value = normalize_captured(converter, decoded.as_ref())?;
                 arguments.insert(name.clone(), value);
                 index += 1;
             }
@@ -743,7 +754,14 @@ fn normalize_uuid(text: &str) -> Option<String> {
 }
 
 fn encode_unreserved(value: &str) -> String {
-    utf8_percent_encode(value, UNRESERVED).to_string()
+    let mut out = String::with_capacity(value.len());
+    push_percent_encoded(&mut out, value);
+    out
+}
+
+fn push_percent_encoded(out: &mut String, value: &str) {
+    write!(out, "{}", utf8_percent_encode(value, UNRESERVED))
+        .expect("writing into a String cannot fail");
 }
 
 fn render_value(converter: &Converter, value: &str) -> Option<String> {
@@ -759,17 +777,17 @@ fn render_value(converter: &Converter, value: &str) -> Option<String> {
             if value.is_empty() || value.starts_with('/') || value.ends_with('/') {
                 return None;
             }
-            let parts: Vec<&str> = value.split('/').collect();
-            if parts.iter().any(|part| part.is_empty()) {
-                return None;
+            let mut out = String::with_capacity(value.len());
+            for (index, part) in value.split('/').enumerate() {
+                if part.is_empty() {
+                    return None;
+                }
+                if index > 0 {
+                    out.push('/');
+                }
+                push_percent_encoded(&mut out, part);
             }
-            Some(
-                parts
-                    .iter()
-                    .map(|part| encode_unreserved(part))
-                    .collect::<Vec<_>>()
-                    .join("/"),
-            )
+            Some(out)
         }
         Converter::Int => value.parse::<i64>().ok().map(|number| number.to_string()),
         Converter::Float => {
@@ -798,18 +816,19 @@ fn render_rule_path(rule: &Rule, arguments: &BTreeMap<String, String>) -> Option
     if rule.segments.is_empty() {
         return Some("/".to_string());
     }
-    let mut parts = Vec::with_capacity(rule.segments.len());
-    for segment in &rule.segments {
+    let mut out = String::from("/");
+    for (index, segment) in rule.segments.iter().enumerate() {
+        if index > 0 {
+            out.push('/');
+        }
         match segment {
-            Segment::Literal(literal) => parts.push(encode_unreserved(literal)),
+            Segment::Literal(literal) => push_percent_encoded(&mut out, literal),
             Segment::Variable { name, converter } => {
                 let value = arguments.get(name)?;
-                parts.push(render_value(converter, value)?);
+                out.push_str(&render_value(converter, value)?);
             }
         }
     }
-    let mut out = String::from("/");
-    out.push_str(&parts.join("/"));
     if rule.trailing_slash {
         out.push('/');
     }
