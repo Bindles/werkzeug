@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+#![warn(missing_docs)]
 //! URL rule matching and building shaped like werkzeug's routing module.
 //!
 //! A [`Rule`] is a path pattern with literal segments and converter variables
@@ -103,7 +104,12 @@ pub enum RoutingError {
     MissingArgument(String),
     /// A build argument cannot be converted by its converter.
     #[error("invalid value {value:?} for argument {name:?}")]
-    InvalidValue { name: String, value: String },
+    InvalidValue {
+        /// Name of the rule argument that failed conversion.
+        name: String,
+        /// Original string value supplied by the caller.
+        value: String,
+    },
 }
 
 /// Result of matching a request path and method against a [`Map`].
