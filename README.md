@@ -155,7 +155,7 @@ empty item.
   and no path-only match exists, a strict rule with the opposite trailing
   slash whose methods allow the request method yields `Redirect { location }`.
   The location is rebuilt from the winning rule with normalized, percent-
-  encoded arguments and never includes a query string. With
+  encoded literal segments and arguments and never includes a query string. With
   `strict_slashes(false)`, both slash forms match directly with no redirect.
   The root rule `/` has only one form.
 - **Building.** `build` validates and normalizes every value, then
@@ -207,9 +207,9 @@ cargo test --all-features
 The suite covers static and dynamic matching, every converter and its
 normalization and rejection cases, method handling (`GET`/`HEAD`, custom
 lists, `405` unions), precedence and tie-breaking, strict-slash redirects in
-both directions, non-strict rules, percent-decoding and encoding, rule
-validation errors, duplicate endpoints, every `build` error, escaping and
-round trips, and doctests.
+both directions, non-strict rules, percent-decoding and encoding, Unicode
+literal and raw-space redirect encoding, rule validation errors, duplicate
+endpoints, every `build` error, escaping and round trips, and doctests.
 
 ## License
 

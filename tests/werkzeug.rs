@@ -1221,3 +1221,29 @@ fn borrowed_and_encoded_segments_match_and_build_unchanged() {
         }
     );
 }
+
+#[test]
+fn unicode_literals_and_raw_spaces_redirect_with_percent_encoding() {
+    let map = map_with(vec![
+        Rule::new("/café/<name>/").unwrap().endpoint("cafe"),
+        Rule::new("/files/<path:p>/").unwrap().endpoint("files"),
+    ]);
+
+    assert_eq!(
+        map.match_request("GET", "/caf%C3%A9/a%20b"),
+        redirect("/caf%C3%A9/a%20b/")
+    );
+    assert_eq!(
+        map.match_request("GET", "/caf%C3%A9/a%20b/"),
+        matched("cafe", &[("name", "a b")])
+    );
+    // Literal segments are percent-encoded in redirect locations too.
+    assert_eq!(
+        map.match_request("GET", "/files/a%20b/c"),
+        redirect("/files/a%20b/c/")
+    );
+    assert_eq!(
+        map.match_request("GET", "/files/a b/c/"),
+        matched("files", &[("p", "a b/c")])
+    );
+}
